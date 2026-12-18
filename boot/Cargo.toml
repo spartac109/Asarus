@@ -1,0 +1,17 @@
+[package]
+name = "asarus-boot"
+version = "0.2.0"
+edition = "2024"
+
+[[bin]]
+name = "asarus-boot"
+test = false
+bench = false
+
+[dependencies]
+asarus-common = { path = "../common" }
+uefi = { version = "0.35", features = ["alloc", "global_allocator", "panic_handler"] }
+
+
+[features]
+diagnostics=[]

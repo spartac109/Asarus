@@ -1,0 +1,12 @@
+[package]
+name = "asarus-common"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+serde = {version="1", default-features=false, features=["derive","alloc"]}
+serde_json = {version="1",default-features=false,features=["alloc"]}
+
+[build-dependencies]
+epaint_default_fonts = "0.30"
+ab_glyph = "0.2"

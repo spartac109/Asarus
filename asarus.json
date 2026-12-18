@@ -1,0 +1,18 @@
+{
+  "theme": "gui",
+  "default_iso": "",
+  "show_sizes": true,
+  "linux": {
+    "nomodeset": false,
+    "verbose": false,
+    "toram": false
+  },
+  "format": {
+    "scheme": "mbr",
+    "target": "both",
+    "filesystem": "fat32",
+    "cluster_size": 0,
+    "label": "ASARUS",
+    "quick_format": true
+  }
+}
