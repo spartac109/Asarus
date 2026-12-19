@@ -2,6 +2,7 @@
 
 extern crate alloc;
 pub mod config;
+pub mod exfat;
 pub mod iso9660;
 pub mod screen;
 use alloc::{string::String, vec::Vec};

@@ -41,6 +41,7 @@ pub enum TargetSystem {
 pub enum Filesystem {
     #[default]
     Fat32,
+    Exfat,
 }
 
 fn default_label() -> String {

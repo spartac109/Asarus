@@ -103,7 +103,7 @@ checksum = "175571dd1d178ced59193a6fc02dde1b972eb0bc56c892cde9beeceac5bf0f6b"
 
 [[package]]
 name = "asarus"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "asarus-common",
  "crc32fast",
@@ -113,18 +113,19 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "asarus-bios"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "asarus-common",
 ]
 
 [[package]]
 name = "asarus-boot"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "asarus-common",
  "uefi",
@@ -132,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "asarus-common"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ab_glyph",
  "epaint_default_fonts",

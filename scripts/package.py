@@ -7,7 +7,7 @@ from pathlib import Path
 import stat
 import zipfile
 
-version = "0.2.0"
+version = "0.3.0"
 target = Path("target")
 out = target / "dist"
 out.mkdir(exist_ok=True)

@@ -33,7 +33,7 @@ struct Manifest {
     version: String,
 }
 
-fn inspect(root: &Path) -> State {
+pub(crate) fn inspect(root: &Path) -> State {
     let dir = root.join("asarus");
     match dir.try_exists() {
         Ok(false) if root.is_dir() => return State::Fresh,
@@ -62,7 +62,9 @@ fn inspect(root: &Path) -> State {
             .split('.')
             .any(|s| s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()))
         || !root
-            .join("EFI/BOOT/BOOTX64.EFI")
+            .join("EFI")
+            .join("BOOT")
+            .join("BOOTX64.EFI")
             .metadata()
             .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
     {
@@ -71,7 +73,37 @@ fn inspect(root: &Path) -> State {
     State::Found(m.version)
 }
 
+#[cfg(windows)]
+pub fn split_marker(root: &Path) -> bool {
+    let marker = root.join("ASARUS.XF");
+    !marker.is_symlink()
+        && marker.metadata().is_ok_and(|m| m.is_file() && m.len() == 1)
+        && fs::read(marker).is_ok_and(|b| b == b"2")
+}
+
+#[cfg(windows)]
+pub fn hidden_boot(device: &Device) -> Option<&Path> {
+    let root = device.split.as_ref()?.boot.as_deref()?;
+    (device.hidden.iter().any(|name| Path::new(name) == root)
+        && crate::writer::volume_path(root.to_str()?).is_ok()
+        && split_marker(root))
+    .then_some(root)
+}
+
 pub fn scan(device: &Device) -> State {
+    #[cfg(windows)]
+    if let Some(split) = &device.split
+        && device.roots.as_slice() == [split.data.as_path()]
+    {
+        // Windows can keep an EFI volume accessible by GUID after its letter
+        // is removed. Don't offer a fresh install on the exFAT data volume.
+        if let Some(root) = hidden_boot(device) {
+            return inspect(root);
+        }
+        if crate::devices::fat_status(&split.data) == Some(false) {
+            return State::Unknown;
+        }
+    }
     let states: Vec<_> = device.roots.iter().map(|p| inspect(p)).collect();
     if states.is_empty() || states.contains(&State::Unknown) {
         return State::Unknown;
@@ -133,7 +165,7 @@ mod tests {
         fs::write(&file, r#"{"format":1,"version":"0.0.9"}"#).unwrap();
         assert_eq!(inspect(root), State::Broken);
         fs::create_dir_all(root.join("EFI/BOOT")).unwrap();
-        fs::write(root.join("EFI/BOOT/BOOTX64.EFI"), "loader").unwrap();
+        fs::write(root.join("EFI").join("BOOT").join("BOOTX64.EFI"), "loader").unwrap();
         assert_eq!(inspect(root), State::Found("0.0.9".into()));
         fs::write(&file, r#"{"format":2,"version":"1.0.0"}"#).unwrap();
         assert_eq!(inspect(root), State::Unknown);
@@ -237,8 +269,13 @@ pub fn install_uefi(
             "Существующий asarus.json повреждён и не заменён",
         ));
     }
-    save_config(root, cfg)?;
-    let _ = ensure_dir(root, "ISO")?;
+    // Split media keep their settings and ISO directory on partition 2.
+    if !root.join("ASARUS.XF").is_file() {
+        if !config_path.exists() {
+            save_config(root, cfg)?;
+        }
+        ensure_dir(root, "ISO")?;
+    }
     let efi = ensure_dir(root, "EFI")?;
     let boot = ensure_dir(&efi, "BOOT")?;
     replace_file(&boot.join("BOOTX64.EFI"), loader)?;
@@ -289,9 +326,15 @@ pub fn save_config(root: &Path, cfg: &asarus_common::config::Config) -> io::Resu
     let mut data = serde_json::to_vec_pretty(cfg).map_err(io::Error::other)?;
     data.push(b'\n');
     let mut file = if path.exists() {
-        fs::OpenOptions::new().write(true).truncate(true).open(&path)?
+        fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)?
     } else {
-        fs::OpenOptions::new().write(true).create_new(true).open(&path)?
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?
     };
     file.write_all(&data)?;
     file.sync_all()
@@ -332,14 +375,17 @@ fn installs_uefi_loader_in_place() {
     let cfg = asarus_common::config::Config::default();
     let loader = b"MZ-test-loader";
     install_uefi(root, loader, false, &cfg).unwrap();
-    assert_eq!(fs::read(root.join("EFI/BOOT/BOOTX64.EFI")).unwrap(), loader);
+    assert_eq!(
+        fs::read(root.join("EFI").join("BOOT").join("BOOTX64.EFI")).unwrap(),
+        loader
+    );
     assert_eq!(inspect(root), State::Found(VERSION.into()));
     assert!(root.join("ISO").is_dir());
     assert!(root.join("asarus.json").is_file());
     // Update repeated works and does not need repartitioning.
     install_uefi(root, b"MZ-updated", false, &cfg).unwrap();
     assert_eq!(
-        fs::read(root.join("EFI/BOOT/BOOTX64.EFI")).unwrap(),
+        fs::read(root.join("EFI").join("BOOT").join("BOOTX64.EFI")).unwrap(),
         b"MZ-updated"
     );
     // Install reserves the preallocated boot log for firmware writes.
@@ -355,5 +401,46 @@ fn installs_uefi_loader_in_place() {
             .kind()
             == io::ErrorKind::InvalidData
     );
-    assert_eq!(fs::read(root.join("EFI/BOOT/BOOTX64.EFI")).unwrap(), b"MZ-trace");
+    assert_eq!(
+        fs::read(root.join("EFI").join("BOOT").join("BOOTX64.EFI")).unwrap(),
+        b"MZ-trace"
+    );
+}
+
+#[test]
+fn update_leaves_split_data_and_legacy_settings_alone() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let cfg = asarus_common::config::Config::default();
+    fs::write(root.join("asarus.json"), br#"{"theme":"cli"}"#).unwrap();
+    install_uefi(root, b"MZ-new", false, &cfg).unwrap();
+    assert_eq!(
+        fs::read(root.join("asarus.json")).unwrap(),
+        br#"{"theme":"cli"}"#
+    );
+    let boot = tempfile::tempdir().unwrap();
+    fs::write(boot.path().join("ASARUS.XF"), b"2").unwrap();
+    install_uefi(boot.path(), b"MZ-new", false, &cfg).unwrap();
+    assert!(!boot.path().join("ISO").exists());
+    assert!(!boot.path().join("asarus.json").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn require_exact_split_marker_and_loader() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let marker = root.join("ASARUS.XF");
+    assert!(!split_marker(root));
+    for wrong in ["", "1", "22", "2\n"] {
+        fs::write(&marker, wrong).unwrap();
+        assert!(!split_marker(root));
+    }
+    fs::write(&marker, b"2").unwrap();
+    assert!(split_marker(root));
+    assert_eq!(inspect(root), State::Fresh);
+    install_uefi(root, b"MZdummy", false, &Default::default()).unwrap();
+    assert_eq!(inspect(root), State::Found(VERSION.to_owned()));
+    fs::remove_file(root.join("EFI/BOOT/BOOTX64.EFI")).unwrap();
+    assert_eq!(inspect(root), State::Broken);
 }

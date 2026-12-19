@@ -28,6 +28,16 @@ fn examples() -> Vec<Target> {
             id: "Демо".into(),
             name: name.into(),
             bytes: gb * 1_000_000_000,
+            identity: String::new(),
+            sector: 512,
+            #[cfg(windows)]
+            hidden: Vec::new(),
+            #[cfg(windows)]
+            split: None,
+            #[cfg(windows)]
+            read_only: false,
+            #[cfg(windows)]
+            complete: true,
             roots: vec![],
         },
         state,
@@ -41,12 +51,22 @@ fn examples() -> Vec<Target> {
     .collect()
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum JobKind {
+    Write,
+    Check,
+    HideBoot,
+}
+
+type JobResult = Result<Option<&'static str>, String>;
+
 struct WriteJob {
-    rx: Receiver<Result<(), String>>,
+    kind: JobKind,
+    rx: Receiver<JobResult>,
     progress: std::sync::Arc<std::sync::atomic::AtomicU64>,
     total: u64,
     target: String,
-    done: Option<Result<(), String>>,
+    done: Option<JobResult>,
 }
 
 #[derive(Default)]
@@ -64,14 +84,23 @@ struct App {
     image_error: Option<String>,
     install_status: Option<(String, bool)>,
     confirm_write: bool,
+    create_usb: bool,
     write: Option<WriteJob>,
+}
+
+fn package_dir() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    if cfg!(target_os = "macos") && dir.ends_with("Asarus.app/Contents/MacOS") {
+        Some(dir.ancestors().nth(3)?.to_owned())
+    } else {
+        Some(dir.to_owned())
+    }
 }
 
 fn find_loader(trace: bool) -> Result<Vec<u8>, String> {
     let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(base) = exe.parent()
-    {
+    if let Some(base) = package_dir() {
         candidates.push(base.join(if trace {
             "ASARUS-TRACE.EFI"
         } else {
@@ -84,8 +113,11 @@ fn find_loader(trace: bool) -> Result<Vec<u8>, String> {
         }));
     }
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("target/asarus-boot-trace.efi"));
-        candidates.push(cwd.join("target/x86_64-unknown-uefi/release/asarus-boot.efi"));
+        candidates.push(cwd.join(if trace {
+            "target/asarus-boot-trace.efi"
+        } else {
+            "target/x86_64-unknown-uefi/release/asarus-boot.efi"
+        }));
     }
     let Some(path) = candidates.into_iter().find(|p| p.is_file()) else {
         return Err(if trace {
@@ -103,6 +135,7 @@ fn find_loader(trace: bool) -> Result<Vec<u8>, String> {
 
 impl App {
     fn refresh(&mut self, ctx: &egui::Context) {
+        self.create_usb = false;
         self.selected = 0;
         self.error = None;
         self.targets.clear();
@@ -182,13 +215,14 @@ impl App {
             return;
         }
         if !self.demo {
-            let root = self
-                .targets
-                .get(self.selected)
-                .and_then(|target| match target.disk.roots.as_slice() {
+            let root = self.targets.get(self.selected).and_then(|target| {
+                match target.disk.roots.as_slice() {
                     [root] => Some(root),
+                    [a, b] if a.join("ASARUS.XF").is_file() => Some(b),
+                    [a, b] if b.join("ASARUS.XF").is_file() => Some(a),
                     _ => None,
-                });
+                }
+            });
             let Some(root) = root else {
                 self.settings_note = Some("Для сохранения нужен один доступный том");
                 return;
@@ -211,7 +245,17 @@ impl App {
             self.install_status = Some(("Накопитель не выбран".into(), true));
             return;
         };
-        let Some(root) = target.disk.roots.first().cloned() else {
+        let roots = &target.disk.roots;
+        let marked = roots
+            .iter()
+            .find(|r| r.join("ASARUS.XF").is_file())
+            .map(|p| p.as_path());
+        #[cfg(windows)]
+        let marked = marked.or_else(|| media::hidden_boot(&target.disk));
+        let Some(root) = marked
+            .or_else(|| (roots.len() == 1).then(|| roots[0].as_path()))
+            .map(std::path::Path::to_path_buf)
+        else {
             self.install_status = Some((
                 "Том не смонтирован. Назначьте букву флешке в системе.".into(),
                 true,
@@ -224,13 +268,16 @@ impl App {
                 | asarus_common::config::TargetSystem::Both
                 | asarus_common::config::TargetSystem::IntelMac
         ) {
-            self.install_status = Some((
-                "Для Legacy BIOS нужна запись готового .img".into(),
-                true,
-            ));
+            self.install_status = Some(("Для Legacy BIOS нужна запись готового .img".into(), true));
             return;
         }
-        if let Some(false) = devices::fat_status(&root) {
+        if marked.is_none()
+            && self.config.format.filesystem == asarus_common::config::Filesystem::Exfat
+        {
+            self.install_status = Some(("Для Update смонтируйте ASARUS_BOOT (FAT32)".into(), true));
+            return;
+        }
+        if devices::fat_status(&root) != Some(true) {
             self.install_status = Some((
                 "Флешка должна быть FAT32. Отформатируйте её или запишите .img".into(),
                 true,
@@ -248,13 +295,23 @@ impl App {
                 return;
             }
         };
+        if let Err(e) = writer::recheck(&target.disk) {
+            self.install_status = Some((e.to_string(), true));
+            return;
+        }
+        let is_split = marked.is_some();
         match media::install_uefi(&root, &loader, trace, &self.config) {
             Ok(()) => {
                 if let Some(target) = self.targets.get_mut(self.selected) {
                     target.state = State::Found(media::VERSION.into());
                 }
                 self.install_status = Some((
-                    "Готово: копируйте ISO в корень или папку ISO на флешке".into(),
+                    if is_split {
+                        "Готово. ISO храните на exFAT"
+                    } else {
+                        "Готово. Копируйте образы в папку ISO"
+                    }
+                    .into(),
                     false,
                 ));
             }
@@ -299,7 +356,46 @@ impl App {
             self.image_error = Some(e.to_string());
             return;
         }
+        self.create_usb = false;
         self.confirm_write = true;
+    }
+
+    #[cfg(windows)]
+    fn volume_job(&mut self, ctx: &egui::Context, kind: JobKind) {
+        if self.demo
+            || self.write.is_some()
+            || !matches!(kind, JobKind::Check if self.confirm_write)
+                && !matches!(kind, JobKind::HideBoot if self.settings_open && !self.confirm_write)
+        {
+            return;
+        }
+        let Some(target) = self.targets.get(self.selected) else {
+            return;
+        };
+        let disk = target.disk.clone();
+        let name = format!("{} · {}", disk.name, disk.id);
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = match kind {
+                JobKind::Check => writer::check_access(&disk),
+                JobKind::HideBoot => writer::hide_boot(&disk),
+                JobKind::Write => unreachable!(),
+            }
+            .map(|_| None)
+            .map_err(|e| e.to_string());
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        self.write = Some(WriteJob {
+            kind,
+            rx,
+            progress: Default::default(),
+            total: 0,
+            target: name,
+            done: None,
+        });
+        self.confirm_write = false;
     }
 
     fn start_write(&mut self, ctx: &egui::Context) {
@@ -308,19 +404,23 @@ impl App {
             self.confirm_write = false;
             return;
         };
-        let Some(path) = self.image_path.clone() else {
-            self.confirm_write = false;
+        if self.demo || !self.confirm_write {
             return;
-        };
-        let raw = match writer::raw_target(&target.disk.id) {
-            Ok(raw) => raw,
-            Err(e) => {
+        }
+        let disk = target.disk.clone();
+        let cfg = self.config.clone();
+        let path = if self.create_usb {
+            None
+        } else {
+            let Some(path) = self.image_path.clone() else {
                 self.confirm_write = false;
-                self.image_error = Some(e.to_string());
                 return;
-            }
+            };
+            Some(path)
         };
-        let total = writer::image_info(&path).unwrap_or(0);
+        let total = path
+            .as_ref()
+            .map_or(1000, |p| writer::image_info(p).unwrap_or(0));
         let capacity = target.disk.bytes;
         let target_name = format!(
             "{}  ·  {:.1} ГБ  ·  {}",
@@ -333,11 +433,23 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = writer::write_image(&path, &raw, capacity, shared).map_err(|e| e.to_string());
+            let result = match path {
+                Some(path) => writer::write_usb_image(&path, &disk, shared).map(|_| None),
+                None => writer::install_split(&disk, &cfg, shared).map(|_| {
+                    #[cfg(windows)]
+                    if !writer::hide_after_install(&disk) {
+                        return Some("Если виден ASARUS_BOOT, скройте его в настройках.");
+                    }
+                    None
+                }),
+            }
+            .map_err(|e| e.to_string());
             let _ = tx.send(result);
             ctx.request_repaint();
         });
+        self.settings_open = false;
         self.write = Some(WriteJob {
+            kind: JobKind::Write,
             rx,
             progress,
             total,
@@ -359,7 +471,7 @@ impl eframe::App for App {
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    job.done = Some(Err("Запись прервана".into()));
+                    job.done = Some(Err("Операция прервана".into()));
                 }
             }
         }

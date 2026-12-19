@@ -34,7 +34,7 @@ fn fat_volume_uuid() -> Option<String> {
             .ok()
         }
     };
-    let mut block = match open_block(device) {
+    let block = match open_block(device) {
         Some(block) => block,
         None => {
             let path = unsafe {
@@ -62,15 +62,13 @@ fn fat_volume_uuid() -> Option<String> {
         return None;
     }
     let mut sector = vec![0u8; block_size];
-    block
-        .read_blocks(media.media_id(), 0, &mut sector)
-        .ok()?;
+    block.read_blocks(media.media_id(), 0, &mut sector).ok()?;
     if sector.len() < 512 || sector[510] != 0x55 || sector[511] != 0xAA {
         return None;
     }
     // FAT32 BPB: root entry count and 16-bit FAT size are zero, volume id at 67.
-    let fat32 =
-        u16::from_le_bytes([sector[17], sector[18]]) == 0 && u16::from_le_bytes([sector[22], sector[23]]) == 0;
+    let fat32 = u16::from_le_bytes([sector[17], sector[18]]) == 0
+        && u16::from_le_bytes([sector[22], sector[23]]) == 0;
     let offset = if fat32 { 67 } else { 39 };
     let id = u32::from_le_bytes(sector.get(offset..offset + 4)?.try_into().ok()?);
     Some(format!("{:04X}-{:04X}", id >> 16, id & 0xffff))
@@ -203,17 +201,42 @@ pub fn launch(img: &Iso, log: &mut crate::diag::Log) -> &'static str {
     drop(file);
     drop(root);
     drop(fs);
+    finish(img, linux, probe, None, log)
+}
+
+pub fn launch_data(
+    img: &Iso,
+    vol: &mut crate::data::Volume,
+    file: asarus_common::exfat::File,
+    log: &mut crate::diag::Log,
+) -> &'static str {
+    let mut read = |offset, buf: &mut [u8]| vol.read_file(file, offset, buf).is_some();
+    let linux = iso9660::load(img, &mut read);
+    let probe = linux.is_err().then(|| iso9660::describe(img, read));
+    let id = vol.serial;
+    finish(
+        img,
+        linux,
+        probe,
+        Some(format!("{:04X}-{:04X}", id >> 16, id & 65535)),
+        log,
+    )
+}
+
+fn finish(
+    img: &Iso,
+    linux: Result<iso9660::Linux, &'static str>,
+    probe: Option<String>,
+    uuid: Option<String>,
+    log: &mut crate::diag::Log,
+) -> &'static str {
     match linux {
         Err(msg) => {
             log.line(&format!("ISO load failed: {msg}"));
             if let Some(probe) = probe {
                 for part in probe.split("] ") {
                     if !part.is_empty() {
-                        let line = if part.ends_with(']') {
-                            part
-                        } else {
-                            part
-                        };
+                        let line = if part.ends_with(']') { part } else { part };
                         log.line(&format!("probe: {line}]"));
                     }
                 }
@@ -229,7 +252,7 @@ pub fn launch(img: &Iso, log: &mut crate::diag::Log) -> &'static str {
                 linux.args
             ));
             if linux.needs_loop {
-                let Some(uuid) = fat_volume_uuid() else {
+                let Some(uuid) = uuid.or_else(fat_volume_uuid) else {
                     log.line("volume UUID: read failed; cannot build img_dev=UUID=");
                     return "Cannot read USB volume ID";
                 };
@@ -244,7 +267,10 @@ pub fn launch(img: &Iso, log: &mut crate::diag::Log) -> &'static str {
                     .replace("__ASARUS_ISO_PATH__", &iso_path);
                 log.line(&format!("kernel args: {}", linux.args));
             }
-            log.line(&format!("starting EFI stub kernel {} bytes", linux.kernel.len()));
+            log.line(&format!(
+                "starting EFI stub kernel {} bytes",
+                linux.kernel.len()
+            ));
             match start(linux) {
                 Ok(_) => {
                     log.line("StartImage returned Ok (Linux returned)");

@@ -153,6 +153,24 @@ fn launch(l: iso9660::Linux) -> &'static str {
     "Linux returned"
 }
 
+fn data_volume() -> Option<asarus_common::exfat::Volume<impl FnMut(u64, &mut [u8]) -> bool>> {
+    let mut mbr = [0; 512];
+    fat::sectors(0, &mut mbr)?;
+    if mbr[466] != 7 || mbr[510..] != [85, 170] {
+        return None;
+    }
+    let base = u32::from_le_bytes(mbr[470..474].try_into().ok()?);
+    let size = u32::from_le_bytes(mbr[474..478].try_into().ok()?);
+    base.checked_add(size)?;
+    asarus_common::exfat::Volume::open(
+        move |lba, out| {
+            lba + out.len() as u64 / 512 <= size as u64
+                && fat::sectors(base + lba as u32, out).is_some()
+        },
+        size as u64,
+    )
+}
+
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".start")]
 pub extern "C" fn start() -> ! {
@@ -166,6 +184,17 @@ pub extern "C" fn start() -> ! {
         ..Default::default()
     };
     let mut cfg = disk.config.clone();
+    let mut volume = disk.split.then(data_volume).flatten();
+    let data = volume.as_mut().and_then(|v| v.catalog());
+    if disk.split {
+        let Some(cat) = &data else {
+            bios(5);
+            line(2, "Asarus: cannot read exFAT partition 2", true);
+            halt()
+        };
+        m.images = cat.files.iter().map(|p| p.0.clone()).collect();
+        cfg = cat.config.clone().unwrap_or_default();
+    }
     cfg.apply(&mut m);
     if cfg.theme == Theme::Gui {
         bios(3);
@@ -209,11 +238,17 @@ pub extern "C" fn start() -> ! {
         }
         if m.page == Page::Plan {
             let img = m.current().unwrap();
-            let first = disk.files[m.selected].1;
+
             msg = if img.family == Family::Windows {
                 "Windows PE is not supported"
             } else {
-                match iso9660::load(img, |off, out| disk.read(first, off, out).is_some()) {
+                match iso9660::load(img, |off, out| {
+                    if let (Some(vol), Some(cat)) = (&mut volume, &data) {
+                        vol.read_file(cat.files[m.selected].1, off, out).is_some()
+                    } else {
+                        disk.read(disk.files[m.selected].1, off, out).is_some()
+                    }
+                }) {
                     Ok(linux) if linux.needs_loop => "CachyOS requires UEFI boot",
                     Ok(linux) => launch(linux),
                     Err(e) => e,

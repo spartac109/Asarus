@@ -1,4 +1,4 @@
-use super::{App, State, media::VERSION};
+use super::{App, JobKind, State, media::VERSION};
 use eframe::egui::*;
 const INK: Color32 = rgb(28, 33, 48);
 const MUTED: Color32 = rgb(101, 110, 131);
@@ -357,7 +357,7 @@ impl App {
                         BLUE
                     },
                 );
-                if status_click.clicked() {
+                if status_click.on_hover_text(msg).clicked() {
                     self.install_status = None;
                 }
             } else {
@@ -406,6 +406,7 @@ impl App {
         } else {
             text(&p, 33., 423., "Предпросмотр без записи на USB", 14., MUTED);
         }
+        let previous = self.selected;
         let popup_id = picker.id.with("list");
         if picker.clicked() && enabled {
             ui.memory_mut(|m| m.toggle_popup(popup_id));
@@ -444,12 +445,20 @@ impl App {
                 });
             },
         );
+        if previous != self.selected {
+            self.config = self.target_config();
+            return;
+        }
         if enabled && run.clicked() {
             if self.demo {
                 self.preview();
             } else if self.image_path.is_some() {
                 self.request_write();
-            } else if target.is_some_and(|t| matches!(t.state, State::Unknown)) {
+            } else if self
+                .targets
+                .get(self.selected)
+                .is_some_and(|t| matches!(t.state, State::Unknown))
+            {
                 self.preview();
             } else {
                 self.install_to_usb();
@@ -460,14 +469,49 @@ impl App {
     pub fn confirm_modal(&mut self, ui: &mut Ui) {
         let p = ui.painter().clone();
         p.rect_filled(ui.max_rect(), 0., rgb(243, 245, 250));
-        card(&p, area(68., 96., 464., 292.), true);
-        heading(&p, 96., 130., "Записать образ на USB?", 18.);
+        card(
+            &p,
+            area(68., 96., 464., if cfg!(windows) { 346. } else { 292. }),
+            true,
+        );
+        #[cfg(windows)]
+        if ui
+            .put(
+                area(96., 389., 408., 35.),
+                Button::new("Проверить доступ без записи"),
+            )
+            .on_hover_text(
+                "Открыть диск и кратко проверить блокировку томов. Разметка и файлы сохранятся.",
+            )
+            .clicked()
+        {
+            self.volume_job(ui.ctx(), JobKind::Check);
+            return;
+        }
+        heading(
+            &p,
+            96.,
+            130.,
+            if self.create_usb {
+                "Переразметить USB?"
+            } else {
+                "Записать образ на USB?"
+            },
+            18.,
+        );
         let target = self.targets.get(self.selected);
         let target_name = target.map_or("—", |t| t.disk.name.as_str());
         let target_info = target.map_or(String::new(), |t| {
             format!("{:.1} ГБ  ·  {}", t.disk.bytes as f64 / 1e9, t.disk.id)
         });
-        text(&p, 96., 168., format!("Накопитель: {target_name}"), 14., INK);
+        text(
+            &p,
+            96.,
+            168.,
+            format!("Накопитель: {target_name}"),
+            14.,
+            INK,
+        );
         text(&p, 96., 192., target_info, 14., MUTED);
         let file = self
             .image_path
@@ -485,11 +529,29 @@ impl App {
             &clip,
             96.,
             228.,
-            format!("Образ: {file}"),
+            if self.create_usb {
+                format!("{:?} · FAT32 (512 МиБ) + exFAT", self.config.format.scheme)
+            } else {
+                format!("Образ: {file}")
+            },
             14.,
             INK,
         );
-        text(&clip, 96., 250., format!("{:.2} ГБ", len as f64 / 1e9), 14., MUTED);
+        text(
+            &clip,
+            96.,
+            250.,
+            if self.create_usb {
+                format!(
+                    "{} · для ISO — всё оставшееся место",
+                    self.config.format.label
+                )
+            } else {
+                format!("{:.2} ГБ", len as f64 / 1e9)
+            },
+            14.,
+            MUTED,
+        );
         text(
             &p,
             96.,
@@ -543,7 +605,7 @@ impl App {
         if cancel.clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
             self.confirm_write = false;
         }
-        if confirm.clicked() {
+        if confirm.clicked() && self.confirm_write {
             self.start_write(ui.ctx());
         }
     }
@@ -561,9 +623,19 @@ impl App {
         let done = job.done.clone();
         let p = ui.painter().clone();
         p.rect_filled(ui.max_rect(), 0., rgb(243, 245, 250));
-        card(&p, area(68., 112., 464., 256.), false);
+        let failed = matches!(done, Some(Err(_)));
+        let bottom = if failed { 440. } else { 368. };
+        card(&p, area(68., 112., 464., bottom - 112.), false);
         let title = match &done {
+            None if job.kind == JobKind::HideBoot => "Скрываю ASARUS_BOOT…",
+            Some(Ok(_)) if job.kind == JobKind::HideBoot => "ASARUS_BOOT скрыт",
+            Some(Err(_)) if job.kind == JobKind::HideBoot => "Не удалось скрыть ASARUS_BOOT",
+            None if job.kind == JobKind::Check => "Проверка доступа…",
+            Some(Ok(_)) if job.kind == JobKind::Check => "Доступ есть",
+            Some(Err(_)) if job.kind == JobKind::Check => "Не удалось получить доступ",
+            None if self.create_usb => "Создание разделов…",
             None => "Запись образа…",
+            Some(Ok(_)) if self.create_usb => "Флешка подготовлена",
             Some(Ok(_)) => "Образ записан",
             Some(Err(_)) => "Ошибка записи",
         };
@@ -574,65 +646,112 @@ impl App {
             &clip,
             96.,
             204.,
-            format!(
-                "{:.1} / {:.1} МБ",
-                done_bytes as f64 / 1e6,
-                total as f64 / 1e6
-            ),
+            if job.kind == JobKind::HideBoot {
+                "Снятие буквы в Проводнике без форматирования".into()
+            } else if job.kind == JobKind::Check {
+                "Проверка без записи и переразметки".into()
+            } else if self.create_usb {
+                "FAT32 + exFAT".into()
+            } else {
+                format!(
+                    "{:.1} / {:.1} МБ",
+                    done_bytes as f64 / 1e6,
+                    total as f64 / 1e6
+                )
+            },
             14.,
             MUTED,
         );
-        let bar = area(96., 228., 408., 14.);
-        p.rect_filled(bar, 7., rgb(222, 226, 236));
-        let fraction = if total == 0 {
-            0.
-        } else {
-            (done_bytes as f64 / total as f64).clamp(0., 1.)
-        };
-        if fraction > 0. {
-            p.rect_filled(
-                area(96., 228., (408. * fraction as f32).max(14.), 14.),
-                7.,
-                BLUE,
+        if job.kind == JobKind::Write {
+            let bar = area(96., 228., 408., 14.);
+            p.rect_filled(bar, 7., rgb(222, 226, 236));
+            let fraction = if total == 0 {
+                0.
+            } else {
+                (done_bytes as f64 / total as f64).clamp(0., 1.)
+            };
+            if fraction > 0. {
+                p.rect_filled(
+                    area(96., 228., (408. * fraction as f32).max(14.), 14.),
+                    7.,
+                    BLUE,
+                );
+            }
+            p.text(
+                pos2(489., 262.),
+                Align2::CENTER_CENTER,
+                format!("{:.0}%", fraction * 100.),
+                bold(15.),
+                INK,
             );
+        } else {
+            p.line_segment([pos2(96., 235.), pos2(504., 235.)], (1., LINE));
         }
-        p.text(
-            pos2(489., 262.),
-            Align2::CENTER_CENTER,
-            format!("{:.0}%", fraction * 100.),
-            bold(15.),
-            INK,
-        );
         match &done {
             None => {
                 text(
                     &p,
                     96.,
                     292.,
-                    "Не отключайте накопитель до завершения записи.",
+                    if job.kind == JobKind::HideBoot {
+                        "Проверяю загрузочный раздел и том с ISO…"
+                    } else if job.kind == JobKind::Check {
+                        "Проверяю диск и блокировку томов…"
+                    } else {
+                        "Не отключайте накопитель до завершения записи."
+                    },
                     14.,
                     rgb(166, 58, 24),
                 );
             }
-            Some(Ok(_)) => {
+            Some(Ok(note)) => {
                 text(
                     &p,
                     96.,
                     292.,
-                    "Можно извлечь накопитель и проверить загрузку.",
+                    if let Some(message) = note {
+                        message
+                    } else if job.kind == JobKind::HideBoot {
+                        "Буква снята. Том с ISO остался доступен."
+                    } else if job.kind == JobKind::Check {
+                        "Диск и тома доступны. Запись не выполнялась."
+                    } else if self.create_usb {
+                        "Подключите USB заново и скопируйте ISO на exFAT."
+                    } else {
+                        "Можно извлечь накопитель и проверить загрузку."
+                    },
                     14.,
                     MUTED,
                 );
             }
             Some(Err(msg)) => {
-                let err_clip = p.with_clip_rect(area(96., 280., 408., 40.));
-                text(&err_clip, 96., 292., msg, 14., rgb(166, 58, 24));
+                ui.allocate_new_ui(
+                    UiBuilder::new().max_rect(area(96., 257., 408., 119.)),
+                    |ui| {
+                        ScrollArea::vertical().max_height(119.).show(ui, |ui| {
+                            ui.add(
+                                Label::new(RichText::new(msg).size(14.).color(rgb(166, 58, 24)))
+                                    .wrap()
+                                    .selectable(true),
+                            );
+                        });
+                    },
+                );
+                if ui
+                    .put(
+                        area(96., 390., 195., 35.),
+                        Button::new("Скопировать ошибку"),
+                    )
+                    .clicked()
+                {
+                    ui.ctx().copy_text(msg.clone());
+                }
             }
         }
         if done.is_some() {
-            let close = click(ui, area(327., 318., 150., 44.), "write-close");
+            let close = click(ui, area(327., bottom - 50., 150., 44.), "write-close");
             p.rect_filled(
-                area(327., 318., 150., 44.),
+                area(327., bottom - 50., 150., 44.),
                 22.,
                 if close.hovered() {
                     rgb(0, 93, 208)
@@ -641,14 +760,26 @@ impl App {
                 },
             );
             p.text(
-                pos2(402., 340.),
+                pos2(402., bottom - 28.),
                 Align2::CENTER_CENTER,
                 "Закрыть",
                 bold(15.),
                 WHITE,
             );
             if close.clicked() {
-                let ok = matches!(done, Some(Ok(())));
+                if job.kind == JobKind::Check {
+                    self.write = None;
+                    return;
+                }
+                if job.kind == JobKind::HideBoot {
+                    self.write = None;
+                    if done.is_some_and(|r| r.is_ok()) {
+                        self.settings_open = false;
+                        self.refresh(ui.ctx());
+                    }
+                    return;
+                }
+                let ok = matches!(done, Some(Ok(_)));
                 self.write = None;
                 self.image_error = None;
                 if ok {
@@ -660,7 +791,7 @@ impl App {
     }
 
     pub fn settings(&mut self, ui: &mut Ui) {
-        use asarus_common::config::{Format, Scheme, TargetSystem};
+        use asarus_common::config::{Filesystem, Format, Scheme, TargetSystem};
         let p = ui.painter().clone();
         p.rect_filled(ui.max_rect(), 0., rgb(243, 245, 250));
         logo(&p);
@@ -691,7 +822,14 @@ impl App {
             ("Файловая система", ""),
             ("Метка тома", ""),
             ("Размер кластера", ""),
-            ("Быстрое форматирование", ""),
+            (
+                if self.config.format.filesystem == Filesystem::Exfat {
+                    "Новая разметка USB"
+                } else {
+                    "Быстрое форматирование"
+                },
+                "",
+            ),
         ]
         .iter()
         .enumerate()
@@ -700,10 +838,7 @@ impl App {
             text(&p, 51., y, key, 14., MUTED);
             let _ = value;
             if i < 5 {
-                p.line_segment(
-                    [pos2(51., y + 22.), pos2(549., y + 22.)],
-                    (1., LINE),
-                );
+                p.line_segment([pos2(51., y + 22.), pos2(549., y + 22.)], (1., LINE));
             }
         }
 
@@ -724,12 +859,15 @@ impl App {
             let next = if i == 0 { Scheme::Mbr } else { Scheme::Gpt };
             if next != self.config.format.scheme {
                 self.config.format.scheme = next;
-                if next == Scheme::Mbr
-                    && self.config.format.target == TargetSystem::IntelMac
-                {
+                if next == Scheme::Mbr && self.config.format.target == TargetSystem::IntelMac {
                     self.config.format.target = TargetSystem::Both;
                 }
-                if next == Scheme::Gpt && self.config.format.target == TargetSystem::Bios {
+                if next == Scheme::Gpt
+                    && matches!(
+                        self.config.format.target,
+                        TargetSystem::Bios | TargetSystem::Both
+                    )
+                {
                     self.config.format.target = TargetSystem::Uefi;
                 }
                 changed = true;
@@ -755,7 +893,7 @@ impl App {
             let (next, scheme) = match i {
                 0 => (TargetSystem::Bios, Some(Scheme::Mbr)),
                 1 => (TargetSystem::Uefi, None),
-                2 => (TargetSystem::Both, None),
+                2 => (TargetSystem::Both, Some(Scheme::Mbr)),
                 _ => (TargetSystem::IntelMac, Some(Scheme::Gpt)),
             };
             if next != self.config.format.target {
@@ -767,19 +905,28 @@ impl App {
             }
         }
 
-        // The boot loaders read FAT32 only. Keep the field visible like Rufus
-        // but do not offer formats that would make the image unbootable.
-        let _ = segments(
+        if let Some(i) = segments(
             ui,
             &p,
             "filesystem",
             549.,
             row_y(2),
-            &["FAT32"],
-            Some(0),
-            94.,
-        );
-
+            &["FAT32", "FAT32 + exFAT"],
+            Some(usize::from(
+                self.config.format.filesystem == Filesystem::Exfat,
+            )),
+            260.,
+        ) {
+            self.config.format.filesystem = if i == 0 {
+                Filesystem::Fat32
+            } else {
+                Filesystem::Exfat
+            };
+            self.config.format.cluster_size = 0;
+            self.config.format.quick_format = true;
+            changed = true;
+        }
+        let split = self.config.format.filesystem == Filesystem::Exfat;
         let input_rect = area(421., row_y(3) - 14., 128., 28.);
         p.rect(
             input_rect,
@@ -808,55 +955,120 @@ impl App {
             changed = true;
         }
 
-        let cluster_values = [0u32, 512, 4096, 32768];
-        let cluster_index = cluster_values
-            .iter()
-            .position(|v| *v == self.config.format.cluster_size)
-            .unwrap_or(0);
-        if let Some(i) = segments(
-            ui,
-            &p,
-            "cluster",
-            549.,
-            row_y(4),
-            &["Авто", "512 Б", "4 КБ", "32 КБ"],
-            Some(cluster_index),
-            260.,
-        ) {
-            if cluster_values[i] != self.config.format.cluster_size {
-                self.config.format.cluster_size = cluster_values[i];
+        if split {
+            text(
+                &p,
+                330.,
+                row_y(4),
+                "Авто · FAT32 4 КБ, exFAT 128 КБ",
+                14.,
+                INK,
+            );
+            let rect = area(365., row_y(5) - 15., 184., 30.);
+            let create = click(ui, rect, "create-usb");
+            p.rect_filled(
+                rect,
+                15.,
+                if create.hovered() {
+                    rgb(255, 215, 209)
+                } else {
+                    rgb(255, 235, 230)
+                },
+            );
+            p.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "Создать разделы…",
+                bold(14.),
+                rgb(166, 58, 24),
+            );
+            if create.clicked() {
+                self.settings_note = if self.demo {
+                    Some("В деморежиме запись отключена")
+                } else if self.targets.get(self.selected).is_none() {
+                    Some("Сначала выберите USB")
+                } else if !Format::valid_label(&self.config.format.label) {
+                    Some("Проверьте метку тома")
+                } else {
+                    self.create_usb = true;
+                    self.confirm_write = true;
+                    None
+                };
+            }
+        } else {
+            let cluster_values = [0u32, 512, 4096, 32768];
+            let cluster_index = cluster_values
+                .iter()
+                .position(|v| *v == self.config.format.cluster_size)
+                .unwrap_or(0);
+            if let Some(i) = segments(
+                ui,
+                &p,
+                "cluster",
+                549.,
+                row_y(4),
+                &["Авто", "512 Б", "4 КБ", "32 КБ"],
+                Some(cluster_index),
+                260.,
+            ) {
+                if cluster_values[i] != self.config.format.cluster_size {
+                    self.config.format.cluster_size = cluster_values[i];
+                    changed = true;
+                }
+            }
+
+            let quick = click(ui, area(499., row_y(5) - 14., 50., 28.), "quick");
+            p.rect_filled(
+                area(501., row_y(5) - 13., 46., 26.),
+                13.,
+                if self.config.format.quick_format {
+                    BLUE
+                } else {
+                    rgb(193, 199, 211)
+                },
+            );
+            p.circle_filled(
+                pos2(
+                    if self.config.format.quick_format {
+                        534.
+                    } else {
+                        514.
+                    },
+                    row_y(5),
+                ),
+                10.,
+                WHITE,
+            );
+            if quick.clicked() {
+                self.config.format.quick_format = !self.config.format.quick_format;
                 changed = true;
             }
         }
-
-        let quick = click(ui, area(499., row_y(5) - 14., 50., 28.), "quick");
-        p.rect_filled(
-            area(501., row_y(5) - 13., 46., 26.),
-            13.,
-            if self.config.format.quick_format {
-                BLUE
-            } else {
-                rgb(193, 199, 211)
-            },
-        );
-        p.circle_filled(
-            pos2(
-                if self.config.format.quick_format {
-                    534.
-                } else {
-                    514.
-                },
-                row_y(5),
-            ),
-            10.,
-            WHITE,
-        );
-        if quick.clicked() {
-            self.config.format.quick_format = !self.config.format.quick_format;
-            changed = true;
-        }
         if changed {
             self.settings_note = None;
+        }
+
+        #[cfg(windows)]
+        if !self.demo
+            && let Some(target) = self.targets.get(self.selected)
+            && let Some(root) = target.disk.visible_boot()
+            && matches!(target.state, State::Found(_))
+        {
+            let button = click(ui, area(45., 366., 500., 35.), "hide-boot");
+            text(
+                &p,
+                51.,
+                384.,
+                format!("Скрыть ASARUS_BOOT ({}) в Проводнике", root.display()),
+                14.,
+                if button.hovered() { INK } else { BLUE },
+            );
+            if button
+                .on_hover_text("Снять только букву загрузочного тома. Файлы останутся на месте.")
+                .clicked()
+            {
+                self.volume_job(ui.ctx(), JobKind::HideBoot);
+            }
         }
 
         let save_rect = area(411., 404., 158., 48.);
@@ -879,6 +1091,8 @@ impl App {
         );
         let note = self.settings_note.unwrap_or(if self.demo {
             "Демо: изменения хранятся только в памяти"
+        } else if split {
+            "Создание разделов удалит все данные"
         } else {
             "Схема, метка и кластер сохраняются в asarus.json"
         });
@@ -893,7 +1107,13 @@ impl App {
             if !Format::valid_label(&self.config.format.label) {
                 self.settings_note = Some("Метка: 1–11 символов A–Z, 0–9, пробел или _");
             } else {
-                self.save_settings();
+                if !self.demo
+                    && self.target_config().format.filesystem != self.config.format.filesystem
+                {
+                    self.settings_note = Some("Сохранение не меняет разметку USB");
+                } else {
+                    self.save_settings();
+                }
             }
             ui.ctx().request_repaint();
         }
@@ -928,7 +1148,12 @@ fn segments(
     p.rect_filled(area(left, y - 14., width, 28.), 14., rgb(235, 239, 247));
     let mut result = None;
     for (i, label) in labels.iter().enumerate() {
-        let seg = area(left + i as f32 * width_each + 2., y - 12., width_each - 4., 24.);
+        let seg = area(
+            left + i as f32 * width_each + 2.,
+            y - 12.,
+            width_each - 4.,
+            24.,
+        );
         let r = click(ui, seg, (id, i));
         let on = selected == Some(i);
         if on {

@@ -290,3 +290,30 @@ pub fn draw(m: &Menu, config: &Config, platform: &str, status: &str, preview: bo
     );
     s
 }
+
+/// Prefer whole pixels. On 1280x800 and similar modes a 3:2 resize
+/// makes the text larger while keeping both edges of the menu visible.
+pub fn uefi_scale(w: usize, h: usize) -> (usize, usize) {
+    let scale = (w / W).min(h / H).clamp(1, 4);
+    if scale == 1 && w >= W * 3 / 2 && h >= H * 3 / 2 {
+        (3, 2)
+    } else {
+        (scale, 1)
+    }
+}
+
+#[test]
+fn fit_uefi_menu() {
+    for (w, h, expected) in [
+        (800, 600, (1, 1)),
+        (1024, 768, (3, 2)),
+        (1280, 800, (3, 2)),
+        (1920, 1080, (2, 1)),
+        (2560, 1600, (3, 1)),
+        (3840, 2160, (4, 1)),
+    ] {
+        let (n, d) = uefi_scale(w, h);
+        assert_eq!((n, d), expected);
+        assert!(W * n / d <= w && H * n / d <= h);
+    }
+}

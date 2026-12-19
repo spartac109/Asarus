@@ -2,6 +2,7 @@
 #![no_main]
 
 extern crate alloc;
+mod data;
 mod diag;
 mod linux;
 use asarus_common::{
@@ -34,7 +35,38 @@ fn graphical(m: &Menu, cfg: &Config, msg: &str) -> uefi::Result {
         return Err(Status::UNSUPPORTED.into());
     }
     let canvas = screen::draw(m, cfg, "UEFI x64", msg, false);
-    let buf: Vec<_> = canvas.0.into_iter().map(BltPixel::from).collect();
+    let (scale, div) = screen::uefi_scale(w, h);
+    let (width, height) = (screen::W * scale / div, screen::H * scale / div);
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(width * height)
+        .map_err(|_| uefi::Error::new(Status::OUT_OF_RESOURCES, ()))?;
+    if div == 2 {
+        // Each pair produces [a, average(a,b), b] on each axis.
+        // Mask off the low bits to avoid carrying across colour channels.
+        let avg = |a: u32, b: u32| (a & b) + (((a ^ b) & 0xfefefe) >> 1);
+        for rows in canvas.0.chunks_exact(2 * screen::W) {
+            let (upper, lower) = rows.split_at(screen::W);
+            for line in 0..3 {
+                let sample = |x: usize| match line {
+                    0 => upper[x],
+                    1 => avg(upper[x], lower[x]),
+                    _ => lower[x],
+                };
+                for x in (0..screen::W).step_by(2) {
+                    let (a, b) = (sample(x), sample(x + 1));
+                    buf.extend([a, avg(a, b), b].map(BltPixel::from));
+                }
+            }
+        }
+    } else {
+        for row in canvas.0.chunks_exact(screen::W) {
+            for _ in 0..scale {
+                for &pixel in row {
+                    buf.extend(core::iter::repeat_n(BltPixel::from(pixel), scale));
+                }
+            }
+        }
+    }
     gop.blt(BltOp::VideoFill {
         color: screen::BG.into(),
         dest: (0, 0),
@@ -43,8 +75,8 @@ fn graphical(m: &Menu, cfg: &Config, msg: &str) -> uefi::Result {
     gop.blt(BltOp::BufferToVideo {
         buffer: &buf,
         src: BltRegion::Full,
-        dest: ((w - screen::W) / 2, (h - screen::H) / 2),
-        dims: (screen::W, screen::H),
+        dest: ((w - width) / 2, (h - height) / 2),
+        dims: (width, height),
     })
 }
 
@@ -183,7 +215,7 @@ fn render(menu: &Menu, error: Option<Status>, msg: &str, cfg: &Config) {
     if let Some(e) = error {
         println!("  Cannot read the boot volume: {e:?}");
     } else if menu.images.is_empty() {
-        println!("  No ISO files. Copy images to / or /ISO on this FAT volume.");
+        println!("  No ISO files. Copy images to / or /ISO on the data volume.");
     } else if menu.page == Page::Images {
         println!(
             "  Select image    [{}/{}]\n",
@@ -282,7 +314,24 @@ fn main() -> Status {
     }
     let mut menu = Menu::default();
     let mut error = None;
-    match catalog() {
+    let split = boot::get_image_file_system(boot::image_handle())
+        .ok()
+        .and_then(|mut fs| fs.open_volume().ok())
+        .is_some_and(|mut root| {
+            root.open(cstr16!("ASARUS.XF"), FileMode::Read, FileAttribute::empty())
+                .is_ok()
+        });
+    let mut volume = split.then(data::open).flatten();
+    let data = volume.as_mut().and_then(|v| v.catalog());
+    let images = if split {
+        log.line("storage: exFAT partition 2");
+        data.as_ref()
+            .map(|c| c.files.iter().map(|(img, _)| img.clone()).collect())
+            .ok_or_else(|| uefi::Error::new(Status::VOLUME_CORRUPTED, ()))
+    } else {
+        catalog()
+    };
+    match images {
         Ok(images) => {
             log.line(&format!("catalog: {} image(s)", images.len()));
             for img in images.iter().take(32) {
@@ -304,7 +353,11 @@ fn main() -> Status {
             error = Some(e.status());
         }
     }
-    let parsed_cfg = config();
+    let parsed_cfg = if split {
+        data.as_ref().and_then(|c| c.config.clone())
+    } else {
+        config()
+    };
     log.line(if parsed_cfg.is_some() {
         "config: asarus.json parsed"
     } else {
@@ -314,12 +367,13 @@ fn main() -> Status {
     #[cfg(feature = "diagnostics")]
     {
         log.line("02 volume scanned");
-        cfg.theme = Theme::Cli;
-        println!("ASARUS 02: catalog ready. Starting text mode.");
+        println!("ASARUS 02: catalog ready. F2 switches theme.");
         boot::stall(1500000);
     }
     cfg.apply(&mut menu);
-    let mut msg = if error.is_some() {
+    let mut msg = if split && error.is_some() {
+        "Cannot read exFAT partition 2"
+    } else if error.is_some() {
         "Cannot read boot volume"
     } else {
         ""
@@ -370,7 +424,11 @@ fn main() -> Status {
             msg = if img.family == Family::Windows {
                 "Use --windows with extracted setup"
             } else {
-                linux::launch(img, &mut log)
+                if let (Some(vol), Some(cat)) = (&mut volume, &data) {
+                    linux::launch_data(img, vol, cat.files[menu.selected].1, &mut log)
+                } else {
+                    linux::launch(img, &mut log)
+                }
             };
             log.line(&format!("launch result: {msg}"));
             menu.page = Page::Options;

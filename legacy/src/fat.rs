@@ -9,13 +9,11 @@ fn long(d: &[u8], i: usize) -> u32 {
 }
 
 // INT 13h extensions use a 32 KiB bounce buffer below 1 MiB.
-fn sectors(mut lba: u32, mut out: &mut [u8]) -> Option<()> {
+pub fn sectors(mut lba: u32, mut out: &mut [u8]) -> Option<()> {
     while !out.is_empty() {
         let n = out.len().min(32768);
         let count = n.div_ceil(512) as u32;
-        if lba.checked_add(count)? > 2048 + 16_777_216 {
-            return None;
-        }
+        lba.checked_add(count)?;
         let packet = [16u32 | (count << 16), 0x60000000, lba, 0];
         unsafe {
             core::ptr::copy_nonoverlapping(packet.as_ptr(), 0x5010 as *mut u32, 4);
@@ -38,6 +36,7 @@ pub struct Volume {
     root: u32,
     pub files: Vec<(Iso, u32)>,
     pub config: Config,
+    pub split: bool,
 }
 impl Volume {
     pub fn open() -> Option<Self> {
@@ -46,7 +45,7 @@ impl Volume {
         let reserved = word(&b, 14) as u32;
         let size = long(&b, 36);
         if word(&b, 11) != 512
-            || !matches!(b[13], 1 | 8)
+            || !matches!(b[13], 1 | 8 | 64)
             || b[16] != 2
             || !(1..=131072).contains(&size)
         {
@@ -61,6 +60,7 @@ impl Volume {
             root: long(&b, 44),
             files: Vec::new(),
             config: Config::default(),
+            split: false,
         };
         v.scan(v.root, "/")?;
         v.files.sort_unstable_by(|a, b| a.0.name.cmp(&b.0.name));
@@ -169,6 +169,8 @@ impl Volume {
                     let mut bytes = vec![0; len as usize];
                     self.read(first, 0, &mut bytes)?;
                     self.config = Config::parse(&bytes).unwrap_or_default();
+                } else if prefix == "/" && name.eq_ignore_ascii_case("asarus.xf") {
+                    self.split = true;
                 } else if prefix == "/" && name.eq_ignore_ascii_case("bootmgr") {
                     self.files
                         .push((Iso::new("Windows Setup".into(), len.into()), first));

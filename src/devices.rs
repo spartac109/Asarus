@@ -4,12 +4,42 @@ use std::{
     process::Command,
 };
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct Device {
     pub id: String,
     pub name: String,
     pub bytes: u64,
+    pub identity: String,
+    pub sector: u64,
+    #[cfg(windows)]
+    pub hidden: Vec<String>,
+    #[cfg(windows)]
+    pub split: Option<SplitVolumes>,
+    #[cfg(windows)]
+    pub read_only: bool,
+    #[cfg(windows)]
+    pub complete: bool,
     pub roots: Vec<PathBuf>,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+pub struct SplitVolumes {
+    pub boot: Option<PathBuf>,
+    pub data: PathBuf,
+}
+
+#[cfg(windows)]
+impl Device {
+    pub fn visible_boot(&self) -> Option<&Path> {
+        let split = self.split.as_ref()?;
+        let boot = split.boot.as_ref()?;
+        let [data, letter] = self.roots.as_slice() else {
+            return None;
+        };
+        (self.complete && data == &split.data && letter == boot && data != letter)
+            .then_some(boot.as_path())
+    }
 }
 
 pub fn find() -> Result<Vec<Device>, String> {
@@ -18,28 +48,41 @@ pub fn find() -> Result<Vec<Device>, String> {
     Ok(disks)
 }
 
+#[cfg(windows)]
+pub fn volume_info(root: &Path) -> std::io::Result<(String, String)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+    let name: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
+    let mut label = [0u16; 261];
+    let mut fs = [0u16; 261];
+    // Both output buffers remain alive for the synchronous call.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            name.as_ptr(),
+            label.as_mut_ptr(),
+            label.len() as u32,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs.as_mut_ptr(),
+            fs.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let decode =
+        |s: &[u16]| String::from_utf16_lossy(s.split(|c| *c == 0).next().unwrap_or_default());
+    Ok((decode(&label), decode(&fs)))
+}
+
 /// Best-effort mounted volume FAT check. Returns None when the OS query fails.
 pub fn fat_status(root: &Path) -> Option<bool> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let result = Command::new("powershell.exe")
-            .creation_flags(0x08000000)
-            .env("ASARUS_ROOT", root)
-            .args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "[System.IO.DriveInfo]::new($env:ASARUS_ROOT).DriveFormat",
-            ])
-            .output()
-            .ok()?;
-        if !result.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&result.stdout).trim().to_ascii_uppercase();
-        return Some(text == "FAT32");
+        return volume_info(root)
+            .ok()
+            .map(|(_, fs)| fs.eq_ignore_ascii_case("FAT32"));
     }
     #[cfg(target_os = "linux")]
     {
@@ -51,11 +94,10 @@ pub fn fat_status(root: &Path) -> Option<bool> {
         if !result.status.success() {
             return None;
         }
-        let text = String::from_utf8_lossy(&result.stdout).trim().to_ascii_lowercase();
-        return Some(matches!(
-            text.as_str(),
-            "vfat" | "msdos" | "fat" | "fat32"
-        ));
+        let text = String::from_utf8_lossy(&result.stdout)
+            .trim()
+            .to_ascii_lowercase();
+        return Some(matches!(text.as_str(), "vfat" | "msdos" | "fat" | "fat32"));
     }
     #[cfg(target_os = "macos")]
     {
@@ -114,7 +156,7 @@ fn platform() -> Result<Vec<Device>, String> {
         "--bytes",
         "--paths",
         "--output",
-        "NAME,TYPE,MODEL,SIZE,TRAN,MOUNTPOINTS",
+        "NAME,TYPE,MODEL,SIZE,TRAN,MOUNTPOINTS,SERIAL,LOG-SEC",
     ]))?;
     linux_disks(&data)
 }
@@ -131,6 +173,9 @@ fn linux_disks(data: &[u8]) -> Result<Vec<Device>, String> {
         model: Option<String>,
         size: u64,
         tran: Option<String>,
+        serial: Option<String>,
+        #[serde(rename = "log-sec", default)]
+        sector: u64,
         r#type: String,
         mountpoints: Vec<Option<PathBuf>>,
         #[serde(default)]
@@ -165,6 +210,16 @@ fn linux_disks(data: &[u8]) -> Result<Vec<Device>, String> {
                 id: n.name,
                 name: n.model.unwrap_or_else(|| "USB".into()),
                 bytes: n.size,
+                identity: n.serial.unwrap_or_default(),
+                sector: n.sector,
+                #[cfg(windows)]
+                hidden: Vec::new(),
+                #[cfg(windows)]
+                split: None,
+                #[cfg(windows)]
+                read_only: false,
+                #[cfg(windows)]
+                complete: true,
                 roots,
             })
         })
@@ -213,6 +268,8 @@ fn platform() -> Result<Vec<Device>, String> {
         if roots.iter().all(|p| p.starts_with("/Volumes")) {
             disks.push(Device {
                 id: id.into(),
+                identity: info["DeviceTreePath"].as_str().unwrap_or_default().into(),
+                sector: info["DeviceBlockSize"].as_u64().unwrap_or(0),
                 name: info["MediaName"].as_str().unwrap_or("USB").into(),
                 bytes: d["Size"].as_u64().unwrap_or(0),
                 roots,

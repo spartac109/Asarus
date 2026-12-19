@@ -18,7 +18,11 @@ impl Log {
         let mut log = Self {
             text: String::from("ASARUS-LOG 2\r\n"),
         };
-        log.line("boot: Asarus 0.2.0 UEFI x64, build cachyos-log-3");
+        log.line(concat!(
+            "boot: Asarus ",
+            env!("CARGO_PKG_VERSION"),
+            " UEFI x64"
+        ));
         log
     }
 

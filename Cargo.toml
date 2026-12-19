@@ -5,7 +5,7 @@ resolver = "3"
 
 [package]
 name = "asarus"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 
 [dependencies]
@@ -14,7 +14,6 @@ eframe = { version = "0.30", default-features = false, features = ["default_font
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-[dev-dependencies]
 tempfile = "3"
 fatfs = { version = "0.3", default-features = false, features = ["alloc", "std"] }
 fscommon = "0.1"
@@ -22,3 +21,6 @@ crc32fast = "1"
 
 [profile.dev]
 debug = 0
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_UI_Shell"] }
